@@ -2,6 +2,7 @@ import http from "node:http";
 import { readFile } from "node:fs/promises";
 import crypto from "node:crypto";
 import { URL } from "node:url";
+import { Pool } from "pg";
 
 function parseDotEnv(content) {
   const out = {};
@@ -16,14 +17,6 @@ function parseDotEnv(content) {
     out[key] = val.replace(/^['"]|['"]$/g, "");
   }
   return out;
-}
-
-function getMimeType(path) {
-  if (path.endsWith(".html")) return "text/html; charset=utf-8";
-  if (path.endsWith(".css")) return "text/css; charset=utf-8";
-  if (path.endsWith(".js")) return "application/javascript; charset=utf-8";
-  if (path.endsWith(".json")) return "application/json; charset=utf-8";
-  return "application/octet-stream";
 }
 
 function constantTimeEqual(a, b) {
@@ -82,7 +75,8 @@ function readBodyJson(req) {
 const ADMIN_COOKIE_NAME = "admin_session";
 
 let env = null;
-let sessions = new Set(); // in-memory tokens (optional; kept for revocation-lite)
+let sessions = new Set();
+let pool = null;
 
 async function loadEnv() {
   try {
@@ -92,16 +86,7 @@ async function loadEnv() {
     env = {};
   }
 
-  // allow fallback to process.env
   const merged = { ...env, ...process.env };
-  const required = ["ADMIN_USER", "ADMIN_PASSWORD", "SESSION_SECRET", "PORT"];
-  for (const k of required) {
-    if (!merged[k]) {
-      // PORT can be defaulted if missing
-      if (k === "PORT") continue;
-      // If not set, server still starts but endpoints will return 500
-    }
-  }
   if (!merged.PORT) merged.PORT = "3001";
   env = merged;
 }
@@ -185,7 +170,7 @@ function adminPage({ error = "" } = {}) {
             </div>
           </form>
           <div class="muted">
-            Uses a signed cookie session. Credentials come from <code>backend/.env</code>.
+            Uses a signed cookie session. Credentials are stored in Postgres (`admin_users` table).
           </div>
         </div>
         <div class="box">
@@ -220,130 +205,3 @@ function adminPage({ error = "" } = {}) {
     const payload = { username: formData.get('username'), password: formData.get('password') };
     const btn = e.currentTarget.querySelector('button[type="submit"]');
     btn.disabled = true;
-    document.getElementById('statusPre').textContent = JSON.stringify({ loading: true }, null, 2);
-
-    const res = await fetch('/api/login', {
-      method:'POST',
-      credentials:'same-origin',
-      headers: { 'Content-Type':'application/json' },
-      body: JSON.stringify(payload)
-    });
-
-    const data = await res.json().catch(()=>({}));
-    if(!res.ok){
-      // show error
-      // simple approach: reload with message
-      location.href = '/admin?error=' + encodeURIComponent(data?.error || 'Login failed');
-      return;
-    }
-    await getStatus();
-    btn.disabled = false;
-  });
-
-  getStatus();
-</script>
-</body>
-</html>`;
-}
-
-function getAdminAuthenticated(req) {
-  if (!env?.SESSION_SECRET) return { authenticated: false, reason: "SESSION_SECRET not set" };
-  const cookies = parseCookies(req);
-  const signed = cookies[ADMIN_COOKIE_NAME];
-  if (!signed) return { authenticated: false, reason: "No session cookie" };
-  if (!hmacVerify(env.SESSION_SECRET, signed)) return { authenticated: false, reason: "Bad signature" };
-
-  // payload is token
-  const payload = signed.slice(0, signed.lastIndexOf("."));
-  const token = payload;
-  const exists = sessions.has(token); // may still be acceptable if we decide to skip, but keep simple
-  if (!exists) return { authenticated: false, reason: "Session not found" };
-  return { authenticated: true, token };
-}
-
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
-  const pathname = url.pathname;
-
-  try {
-    // Basic CORS: same-origin only by default. No need to add.
-    if (!env) await loadEnv();
-
-    if (req.method === "GET" && pathname === "/admin") {
-      const error = url.searchParams.get("error") || "";
-      html(res, 200, adminPage({ error }));
-      return;
-    }
-
-    if (req.method === "GET" && pathname === "/api/status") {
-      const auth = getAdminAuthenticated(req);
-      json(res, 200, { authenticated: auth.authenticated, reason: auth.reason || null });
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/login") {
-      const body = await readBodyJson(req);
-      const username = String(body?.username ?? "");
-      const password = String(body?.password ?? "");
-      if (!env.ADMIN_USER || !env.ADMIN_PASSWORD || !env.SESSION_SECRET) {
-        json(res, 500, { ok: false, error: "Server not configured" });
-        return;
-      }
-      if (username !== env.ADMIN_USER || password !== env.ADMIN_PASSWORD) {
-        json(res, 401, { ok: false, error: "Invalid credentials" });
-        return;
-      }
-
-      // create session token + sign
-      const token = crypto.randomBytes(32).toString("hex");
-      sessions.add(token);
-
-      const signed = hmacSign(env.SESSION_SECRET, token);
-
-      res.writeHead(200, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Set-Cookie": `${ADMIN_COOKIE_NAME}=${encodeURIComponent(signed)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400`,
-      });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/logout") {
-      const cookies = parseCookies(req);
-      const signed = cookies[ADMIN_COOKIE_NAME];
-      if (signed) {
-        const payload = signed.slice(0, signed.lastIndexOf("."));
-        sessions.delete(payload);
-      }
-
-      res.writeHead(200, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Set-Cookie": `${ADMIN_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
-      });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
-
-    // simple health endpoint
-    if (req.method === "GET" && pathname === "/health") {
-      json(res, 200, { ok: true });
-      return;
-    }
-
-    // default 404
-    json(res, 404, { ok: false, error: "Not found" });
-  } catch (e) {
-    json(res, 500, { ok: false, error: e?.message || "Server error" });
-  }
-});
-
-function main() {
-  const port = Number(process.env.PORT || env?.PORT || 3001);
-  server.listen(port, () => {
-    // eslint-disable-next-line no-console
-    console.log(`Backend admin server running on http://localhost:${port}/admin`);
-  });
-}
-
-await loadEnv();
-main();
