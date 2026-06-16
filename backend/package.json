@@ -1,0 +1,10 @@
+{
+  "name": "backend-admin",
+  "private": true,
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs"
+  }
+}

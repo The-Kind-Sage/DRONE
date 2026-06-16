@@ -1,0 +1,8 @@
+- [x] Create `backend/` folder with minimal Node (ESM) HTTP server implementing:
+  - [x] GET `/admin` admin login page + dashboard UI
+  - [x] POST `/api/login` login using `ADMIN_USER`/`ADMIN_PASSWORD` from `backend/.env`
+  - [x] POST `/api/logout` logout (clear session cookie)
+  - [x] Signed cookie (HMAC) for auth
+- [x] Add `backend/.env.example` (no real secrets)
+- [x] Update root `.gitignore` to ignore `.env`, `backend/.env`
+- [x] Add `backend/README.md` with run instructions
